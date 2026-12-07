@@ -120,6 +120,7 @@
   tr:hover td { background: var(--bg-secondary); }
   .tr-prep td { background: #f2f9ec; }
   .tr-prep:hover td { background: #e8f5da; }
+  .badge.rate { background: var(--bg-warning); color: var(--text-warning); }
 
   /* ── Tabs ── */
   .tab-bar { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px 0; border-bottom: 0.5px solid var(--border-light); }
@@ -264,6 +265,34 @@
         <div id="prepList"></div>
       </div>
 
+      <!-- Repo Rate Change -->
+      <div class="card">
+        <div class="card-title">Repo Rate Change</div>
+        <div class="row2">
+          <div>
+            <label class="lbl" for="rYear">After Year</label>
+            <input type="number" id="rYear" value="2" min="0" max="30" step="1">
+          </div>
+          <div>
+            <label class="lbl" for="rMo">Month (0–11)</label>
+            <input type="number" id="rMo" value="0" min="0" max="11" step="1">
+          </div>
+        </div>
+        <div class="field" style="margin-bottom:10px">
+          <label class="lbl" for="rDelta">Rate Change (%)</label>
+          <input type="number" id="rDelta" value="0.25" min="-5" max="5" step="0.05">
+          <p style="font-size:11px;color:var(--text-secondary);margin-top:4px">0.25 = 25 bps hike, -0.25 = cut. Assumes your repo-linked loan passes it on in full.</p>
+        </div>
+        <label class="lbl">Adjustment Mode</label>
+        <div class="pill-group">
+          <button class="pill on" id="rTenure" onclick="setRateMode('tenure')">Extend Tenure</button>
+          <button class="pill"    id="rEMI"    onclick="setRateMode('emi')">Raise EMI</button>
+        </div>
+        <p id="rateModeHint" style="font-size:11px;color:var(--text-secondary);margin-bottom:6px">Keep EMI same, loan runs longer (shorter on a cut)</p>
+        <button class="btn-add" onclick="addRate()">+ Add Rate Change</button>
+        <div id="rateList"></div>
+      </div>
+
       <!-- Income Tax Benefits -->
       <div class="card">
         <div class="card-title">Income Tax Benefits</div>
@@ -310,6 +339,12 @@
         </div>
       </div>
 
+      <!-- Rate change: Raise EMI vs Extend Tenure -->
+      <div class="card" id="rateCompareCard" style="display:none">
+        <div class="card-title">Rate Change Impact</div>
+        <div id="rateCompare" style="overflow-x:auto"></div>
+      </div>
+
       <!-- Cost Breakdown -->
       <div class="card">
         <div class="card-title">Cost Breakdown</div>
@@ -333,6 +368,7 @@
           <div class="legend-item"><div class="legend-swatch" style="background:#b5d4f4"></div>Principal</div>
           <div class="legend-item"><div class="legend-swatch" style="background:#c0dd97"></div>Prepayment</div>
           <div class="legend-item"><div class="legend-dash"></div>Balance (right axis)</div>
+          <div class="legend-item"><div class="legend-swatch" style="width:2px;background:#d98a1f"></div>Rate change</div>
         </div>
         <div id="emiChart"></div>
       </div>
@@ -400,6 +436,8 @@
 /* ══ State ══ */
 let preps      = [];
 let mode       = 'tenure';
+let rateChanges = [];
+let rateMode    = 'tenure';
 let tabMode    = 'yearly';
 let propType   = 'self';
 let taxBracket = 20;
@@ -432,10 +470,23 @@ function calcEMI(P, aR, m) {
   return P * r * Math.pow(1 + r, m) / (Math.pow(1 + r, m) - 1);
 }
 
-/* ══ Generate schedule (with beginBalance + cumulative interest) ══ */
-function genSchedule(P, aR, tenM, prepayments) {
+/* Months needed to clear a balance at a given EMI (Infinity if EMI never covers interest) */
+function monthsLeft(bal, aR, emi) {
   const r = aR / 12 / 100;
-  let e   = calcEMI(P, aR, tenM);
+  if (r === 0) return Math.ceil(bal / emi - 1e-6);
+  if (emi <= bal * r) return Infinity;
+  return Math.ceil(-Math.log(1 - bal * r / emi) / Math.log(1 + r) - 1e-6);
+}
+
+/* ══ Generate schedule (with beginBalance + cumulative interest) ══ */
+const MAX_LOAN_MONTHS = 480;   // a rate hike may not stretch the loan past 40 years
+
+function genSchedule(P, aR, tenM, prepayments, rateChanges = []) {
+  let rate = aR;
+  let e    = calcEMI(P, aR, tenM);
+  let emiAfterRate = null, capped = false;
+  const rm = {};
+  rateChanges.forEach(c => { const k = c.year*12+c.month; (rm[k]=rm[k]||[]).push(c); });
   let bal = P;
   const sched = [];
   let totInt = 0, cumInt = 0;
@@ -446,7 +497,20 @@ function genSchedule(P, aR, tenM, prepayments) {
   while (bal > 1 && month < tenM + 720) {
     month++;
     const beginBalance = bal;
-    const interest = bal * r;
+    /* a change dated "after N months" applies from month N+1 */
+    const changes = rm[month - 1] || [];
+    for (const c of changes) {
+      const left = monthsLeft(bal, rate, e);
+      rate = Math.max(0, Math.round((rate + c.delta) * 100) / 100);
+      if (c.mode === 'emi') {
+        e = calcEMI(bal, rate, left);
+      } else {
+        const allowed = Math.max(left, MAX_LOAN_MONTHS - (month - 1));
+        if (monthsLeft(bal, rate, e) > allowed) { e = calcEMI(bal, rate, allowed); capped = true; }
+      }
+      emiAfterRate = e;
+    }
+    const interest = bal * rate / 12 / 100;
     let princ = Math.min(e - interest, bal);
     if (princ < 0) princ = 0;
     bal -= princ;
@@ -455,13 +519,11 @@ function genSchedule(P, aR, tenM, prepayments) {
     const ps = pm[month] || [];
     let prepaid = 0, newE = e;
     for (const p of ps) {
+      const left = monthsLeft(bal, rate, e);
       const a = Math.min(p.amount, bal);
       prepaid += a; bal -= a;
       if (bal < 0) bal = 0;
-      if (p.mode === 'emi' && bal > 0) {
-        const rem = tenM - month;
-        if (rem > 0) { newE = calcEMI(bal, aR, rem); e = newE; }
-      }
+      if (p.mode === 'emi' && bal > 0 && left > 0) { newE = calcEMI(bal, rate, left); e = newE; }
     }
     sched.push({
       month, year: Math.ceil(month / 12),
@@ -472,11 +534,13 @@ function genSchedule(P, aR, tenM, prepayments) {
       prepaid:  Math.round(prepaid),
       balance:  Math.round(bal),
       cumInt:   Math.round(cumInt),
-      newEMI:   prepaid > 0 ? Math.round(newE) : null
+      newEMI:   prepaid > 0 ? Math.round(newE) : null,
+      rate,
+      rateChanged: changes.length > 0
     });
     if (bal <= 1) break;
   }
-  return { sched, totInt };
+  return { sched, totInt, emiAfterRate, finalRate: rate, capped };
 }
 
 /* ══ Toggle helpers ══ */
@@ -537,10 +601,11 @@ function renderTable(sched) {
       map[r.year].prepaid+= r.prepaid;
       map[r.year].emi    += r.emiPaid;
       map[r.year].bal     = r.balance;
+      if (r.rateChanged) map[r.year].newRate = r.rate;
     });
     $('tBody').innerHTML = Object.values(map).map(r => `
       <tr class="${r.prepaid>0?'tr-prep':''}">
-        <td>Year ${r.year}${r.prepaid>0?'<span class="badge">Prepaid</span>':''}</td>
+        <td>Year ${r.year}${r.prepaid>0?'<span class="badge">Prepaid</span>':''}${rateBadge(r.newRate)}</td>
         <td>₹${fmtN(r.beginBal)}</td>
         <td>₹${fmtN(r.emi)}</td>
         <td style="color:#185fa5">₹${fmtN(r.princ)}</td>
@@ -551,7 +616,7 @@ function renderTable(sched) {
   } else {
     $('tBody').innerHTML = sched.map(r => `
       <tr class="${r.prepaid>0?'tr-prep':''}">
-        <td>Mo ${r.month} (Yr ${r.year})${r.prepaid>0?'<span class="badge">Prep</span>':''}</td>
+        <td>Mo ${r.month} (Yr ${r.year})${r.prepaid>0?'<span class="badge">Prep</span>':''}${rateBadge(r.rateChanged ? r.rate : undefined)}</td>
         <td>₹${fmtN(r.beginBalance)}</td>
         <td>₹${fmtN(r.emiPaid)}</td>
         <td style="color:#185fa5">₹${fmtN(r.principal)}</td>
@@ -572,6 +637,57 @@ function renderPrepList() {
       </div>
       <button class="rm-btn" onclick="removePrep(${i})">✕ Remove</button>
     </div>`).join('');
+}
+
+/* ══ Rate change list, badge and comparison ══ */
+const rateBadge = rate => rate === undefined ? '' : `<span class="badge rate">${rate.toFixed(2)}%</span>`;
+const fmtDelta  = d => (d > 0 ? '+' : '') + d.toFixed(2) + '%';
+const fmtDur    = m => `${Math.floor(m/12)}y ${m%12}m`;
+
+function renderRateList(loanMonths) {
+  $('rateList').innerHTML = rateChanges.map((c,i) => `
+    <div class="prep-tag">
+      <div>
+        <div style="font-size:13px;font-weight:600">${fmtDelta(c.delta)}</div>
+        <div style="font-size:11px;color:var(--text-secondary)">Yr ${c.year} Mo ${c.month} · ${c.mode==='tenure'?'Extend Tenure':'Raise EMI'}${c.year*12+c.month >= loanMonths ? ' · not applied (loan already closed)' : ''}</div>
+      </div>
+      <button class="rm-btn" onclick="removeRate(${i})">✕ Remove</button>
+    </div>`).join('');
+}
+
+/* Shows both ways of absorbing the same rate changes, whatever mode each entry uses */
+function renderRateCompare(P, aR, tenM) {
+  const as = m => genSchedule(P, aR, tenM, preps, rateChanges.map(c => ({ ...c, mode: m })));
+  const none = genSchedule(P, aR, tenM, preps);
+  const emi = as('emi'), ten = as('tenure');
+  const applied = emi.emiAfterRate !== null || ten.emiAfterRate !== null;
+  $('rateCompareCard').style.display = applied ? 'block' : 'none';
+  if (!applied) { $('rateCompare').innerHTML = ''; return; }
+
+  /* EMI in the no-change loan at the time of the last applied rate change */
+  let at = 0;
+  ten.sched.forEach((r,i) => { if (r.rateChanged) at = i; });
+  const noneEMI = (none.sched[at] || none.sched[none.sched.length-1]).emiPaid;
+
+  const extra = s => {
+    const d = s.totInt - none.totInt;
+    return Math.abs(d) < 1 ? '—' : (d > 0 ? '+' : '–') + '₹' + fmtL(Math.abs(d));
+  };
+  const rows = [
+    ['Interest rate',  aR.toFixed(2)+'%',      emi.finalRate.toFixed(2)+'%',   ten.finalRate.toFixed(2)+'%'],
+    ['Monthly EMI',    '₹'+fmtN(noneEMI),      '₹'+fmtN(emi.emiAfterRate),     '₹'+fmtN(ten.emiAfterRate)],
+    ['Loan length',    fmtDur(none.sched.length), fmtDur(emi.sched.length),    fmtDur(ten.sched.length)],
+    ['Total interest', '₹'+fmtL(none.totInt),  '₹'+fmtL(emi.totInt),           '₹'+fmtL(ten.totInt)],
+    ['Extra interest', '—',                    extra(emi),                     extra(ten)],
+  ];
+  const gap = ten.totInt - emi.totInt;
+  $('rateCompare').innerHTML = `
+    <table class="sens-table">
+      <thead><tr><th></th><th style="text-align:right">No Change</th><th style="text-align:right">Raise EMI</th><th style="text-align:right">Extend Tenure</th></tr></thead>
+      <tbody>${rows.map(r => `<tr>${r.map(v => `<td>${v}</td>`).join('')}</tr>`).join('')}</tbody>
+    </table>
+    ${Math.abs(gap) >= 1 ? `<div class="savings-box">${gap > 0 ? 'Raising the EMI' : 'Letting the tenure change'} costs ₹${fmtL(Math.abs(gap))} less in interest</div>` : ''}
+    ${ten.capped ? `<div class="savings-box" style="background:var(--bg-danger);border-color:var(--border-danger);color:var(--text-danger)">⚠ Tenure alone cannot absorb this hike: the loan would not close within ${MAX_LOAN_MONTHS/12} years, so the EMI is raised too.</div>` : ''}`;
 }
 
 /* ══ Tax benefits ══ */
@@ -656,6 +772,8 @@ function renderEMIChart(sched, P) {
     yearMap[r.year].bal     = r.balance;
     runInt += r.interest;
     yearMap[r.year].cumInt  = runInt;
+    yearMap[r.year].rate    = r.rate;
+    if (r.rateChanged) yearMap[r.year].rateChanged = true;
   });
   const years = Object.values(yearMap);
   const n     = years.length;
@@ -711,6 +829,13 @@ function renderEMIChart(sched, P) {
     `<circle id="bdot-${i}" cx="${xc(i)}" cy="${yBal(y.bal)}" r="2.5" fill="#185fa5" stroke="#fff" stroke-width="1.2" opacity="0.8" style="transition:r 0.12s,opacity 0.12s"/>`
   ).join('');
 
+  /* markers for years in which the rate changed */
+  const rateMarks = years.map((y,i) => y.rateChanged
+    ? `<line x1="${xc(i)}" y1="${pad.top}" x2="${xc(i)}" y2="${pad.top+cH}" stroke="#d98a1f" stroke-width="1.5"/>
+       <text x="${xc(i)}" y="${pad.top-6}" text-anchor="middle" font-size="9" fill="#854f0b">${y.rate.toFixed(2)}%</text>`
+    : ''
+  ).join('');
+
   /* crosshair (vertical) */
   const crosshair = `<line id="chLine" x1="0" y1="${pad.top}" x2="0" y2="${pad.top+cH}" stroke="#706f6b" stroke-width="1" stroke-dasharray="3,2" opacity="0"/>`;
 
@@ -722,7 +847,7 @@ function renderEMIChart(sched, P) {
   /* x-axis labels */
   const step = Math.max(1, Math.ceil(n / 10));
   const xLbls = years.map((_,i) =>
-    (i%step===0 || i===n-1) ? `<text x="${xc(i)}" y="${pad.top+cH+20}" text-anchor="middle" font-size="9" fill="#a09d98">Yr ${i+1}</text>` : ''
+    ((i%step===0 && (n-1-i)*2 > step) || i===n-1) ?`<text x="${xc(i)}" y="${pad.top+cH+20}" text-anchor="middle" font-size="9" fill="#a09d98">Yr ${i+1}</text>` : ''
   ).join('');
 
   /* axis lines */
@@ -738,6 +863,7 @@ function renderEMIChart(sched, P) {
       ${barGroups}
       <polyline points="${balPts}" fill="none" stroke="#185fa5" stroke-width="1.6" stroke-dasharray="5,3" opacity="0.75"/>
       ${balDots}
+      ${rateMarks}
       ${crosshair}
       ${overlays}
       ${axes}
@@ -817,8 +943,12 @@ function showChartTooltip(i, y, e) {
         </div>
         <div style="display:flex;justify-content:space-between;gap:20px">
           <span style="color:var(--text-secondary)">Loan paid to date</span>
-          <span style="font-weight:600;color:var(--tex
-        </div>t-success)">${((1 - y.bal / window._chartP) * 100).toFixed(1)}%</span>
+          <span style="font-weight:600;color:var(--text-success)">${((1 - y.bal / window._chartP) * 100).toFixed(1)}%</span>
+        </div>
+        <div style="display:flex;justify-content:space-between;gap:20px">
+          <span style="color:var(--text-secondary)">Rate at year end</span>
+          <span style="font-weight:500">${y.rate.toFixed(2)}%</span>
+        </div>
       </div>
     </div>`;
 
@@ -976,6 +1106,25 @@ function addPrep() {
 }
 function removePrep(i) { preps.splice(i,1); calc(); }
 
+/* ══ Add/remove rate change ══ */
+function setRateMode(m) {
+  rateMode = m;
+  $('rTenure').className = 'pill' + (m==='tenure'?' on':'');
+  $('rEMI').className    = 'pill' + (m==='emi'   ?' on':'');
+  $('rateModeHint').textContent = m==='tenure'
+    ? 'Keep EMI same, loan runs longer (shorter on a cut)'
+    : 'Keep tenure same, pay a higher EMI (lower on a cut)';
+}
+function addRate() {
+  const year  = Math.max(0, parseInt($('rYear').value) || 0);
+  const month = Math.max(0, parseInt($('rMo').value)   || 0);
+  const delta = parseFloat($('rDelta').value) || 0;
+  if (!delta) return;
+  rateChanges.push({ year, month, delta, mode: rateMode });
+  calc();
+}
+function removeRate(i) { rateChanges.splice(i,1); calc(); }
+
 /* ══ Main calc & render ══ */
 function calc() {
   const P    = parseFloat($('amt').value)    || 3000000;
@@ -992,16 +1141,20 @@ function calc() {
 
   const baseEMI = calcEMI(P, aR, tenM);
   const { sched: baseSched, totInt: baseInt } = genSchedule(P, aR, tenM, []);
-  const { sched: modSched,  totInt: modInt  } = genSchedule(P, aR, tenM, preps);
+  /* rate changes but no prepayments: the fair baseline for prepayment savings */
+  const { sched: rateSched, totInt: rateInt } = genSchedule(P, aR, tenM, [], rateChanges);
+  const { sched: modSched,  totInt: modInt  } = genSchedule(P, aR, tenM, preps, rateChanges);
 
   window._schedule  = modSched;
-  window._baseSched = baseSched;
+  window._baseSched = rateSched;
 
   const origMo     = baseSched.length;
   const modMo      = modSched.length;
-  const savedMo    = origMo - modMo;
-  const savedInt   = baseInt - modInt;
-  const totalPrep  = preps.reduce((s,p) => s+p.amount, 0);
+  const savedMo    = rateSched.length - modMo;
+  const savedInt   = rateInt - modInt;
+  const rateCost   = rateInt - baseInt;
+  /* what was actually applied: an entry can exceed the balance or fall after closure */
+  const totalPrep  = modSched.reduce((s,r) => s+r.prepaid, 0);
   const lastEMI    = modSched.length ? modSched[modSched.length-1].emiPaid : baseEMI;
   const emiReduced = preps.some(p => p.mode === 'emi');
 
@@ -1010,21 +1163,26 @@ function calc() {
 
   /* ── tiles ── */
   $('sEMI').textContent      = '₹' + fmtN(lastEMI);
-  $('sEMIsub').textContent   = emiReduced ? `Was ₹${fmtN(baseEMI)}` : 'Fixed monthly payment';
+  $('sEMIsub').textContent   = (emiReduced || Math.round(baseEMI) !== lastEMI) ? `Was ₹${fmtN(baseEMI)}` : 'Fixed monthly payment';
   $('sInt').textContent      = '₹' + fmtL(modInt);
-  $('sIntSub').textContent   = savedInt > 0 ? `Saved ₹${fmtL(savedInt)} 🎉` : Math.round(modInt/P*100)+'% of principal';
+  $('sIntSub').textContent   = savedInt > 0 ? `Saved ₹${fmtL(savedInt)} 🎉`
+    : Math.abs(rateCost) >= 1 ? `${rateCost > 0 ? '+' : '–'}₹${fmtL(Math.abs(rateCost))} from rate changes`
+    : Math.round(modInt/P*100)+'% of principal';
   $('sTotalPay').textContent = '₹' + fmtL(totalPaid);
   $('sTotalPaySub').textContent = totalPrep > 0
     ? `EMIs ₹${fmtL(totalEMIPaid)} + prepaid ₹${fmtL(totalPrep)}`
     : `Over ${modMo} monthly payments`;
   const clsY = Math.floor(modMo/12), clsM = modMo%12;
   $('sCls').textContent    = clsY + 'y ' + clsM + 'm';
-  $('sClsSub').textContent = savedMo > 0 ? `${Math.floor(savedMo/12)}y ${savedMo%12}m earlier` : tenM+' months total';
+  const vsOrig = modMo - origMo;
+  $('sClsSub').textContent = vsOrig < 0 ? `${fmtDur(-vsOrig)} earlier`
+    : vsOrig > 0 ? `${fmtDur(vsOrig)} later than original`
+    : modMo+' months total';
 
   /* ── bars ── */
-  const total   = P + modInt + totalPrep;
+  const total   = P + modInt;   // prepayments are part of P, not on top of it
   const barDefs = [
-    { label:'Principal',      amt:P,         fill:'#b5d4f4', text:'#185fa5' },
+    { label: totalPrep > 0 ? 'Principal via EMIs' : 'Principal', amt:P - totalPrep, fill:'#b5d4f4', text:'#185fa5' },
     { label:'Total Interest', amt:modInt,     fill:'#f7c1c1', text:'#a32d2d' },
     { label:'Prepayments',    amt:totalPrep,  fill:'#c0dd97', text:'#3b6d11' },
   ];
@@ -1045,10 +1203,12 @@ function calc() {
 
   renderTable(modSched);
   renderPrepList();
+  renderRateList(modMo);
+  renderRateCompare(P, aR, tenM);
   renderTaxBenefits(modSched, P);
   renderEMIChart(modSched, P);
   renderRateSensitivity(P, aR, tenM);
-  if (showROI) renderROI(baseSched, modSched, preps, parseFloat($('altYield').value)||7);
+  if (showROI) renderROI(rateSched, modSched, preps, parseFloat($('altYield').value)||7);
 }
 
 /* ══ Slider ↔ input sync ══ */
